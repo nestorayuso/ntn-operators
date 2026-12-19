@@ -61,7 +61,8 @@ dropped sync.
 kubectl describe satelliteephemeris <ephemeris> -n "$NS"
 # Conditions to read:
 #   GPDataFetched=False  → the fetch itself is failing (reason: RateLimited / AuthFailed /
-#                          FetchFailed / FetcherSetupFailed / InsecureURL — full set under NTNGPFetchNotReady)
+#                          FetchFailed / FetcherSetupFailed / InsecureURL / SourceHostNotAllowed —
+#                          full set under NTNGPFetchNotReady)
 #   EphemerisEpochStale=True with the offending NORAD IDs in the message
 #   GPDataParsed / PassesPredicted → whether anything downstream still ran
 ```
@@ -182,7 +183,7 @@ printf '#   kubectl delete pod -n %q %q\n' "$OPERATOR_NS" "$POD"
 # CreateContainerConfigError — its image declares no numeric non-root user (nicolaka/netshoot#163);
 # there, use a debug image that declares a numeric non-root USER (or --custom a runAsUser).
 kubectl debug -n "$OPERATOR_NS" -it "$POD" --profile=restricted \
-  --image=nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70 \
+  --image=nicolaka/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a \
   -- nc -vz "$HOST" "$PORT"
 )
 ```
@@ -353,8 +354,10 @@ failed reconcile, so it catches a pipeline that never came up (bad credentials
 Secret, DNS/egress blocked, an insecure `http://` source refused, or the source
 persistently erroring with no cache). **Diagnose:** the SatelliteEphemeris
 `GPDataFetched` condition reason (`FetcherSetupFailed`, `InsecureURL`,
-`FetchFailed`, `AuthFailed`, `RateLimited`), then network egress / credentials /
-source URL. **Escalate** to the ephemeris data owner or the platform (egress).
+`FetchFailed`, `AuthFailed`, `RateLimited`, `SourceHostNotAllowed`), then network
+egress / credentials / source URL. `SourceHostNotAllowed` means the source URL's
+host, or a host it redirected to, is not in `--ephemeris-allowed-source-hosts`:
+fix the URL or add the host to the flag. **Escalate** to the ephemeris data owner or the platform (egress).
 
 ---
 

@@ -8,11 +8,12 @@ else
 GOBIN=$(shell go env GOBIN)
 endif
 
-# CONTAINER_TOOL defines the container tool to be used for building images.
-# Be aware that the target commands are only tested with Docker which is
-# scaffolded by default. However, you might want to replace it to use other
-# tools. (i.e. podman)
-CONTAINER_TOOL ?= docker
+# CONTAINER_TOOL defines the container tool to be used for building images and
+# running kpt functions. CI uses docker; podman is picked when docker is not installed.
+CONTAINER_TOOL ?= $(if $(shell command -v docker),docker,$(if $(shell command -v podman),podman,docker))
+# CONTAINER_BUILD_EXTRA_ARGS is added to each `$(CONTAINER_TOOL) build`, e.g. --network=host when
+# podman passes the host's proxy on 127.0.0.1 into a build, where it is unreachable.
+CONTAINER_BUILD_EXTRA_ARGS ?=
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 # Options are set to exit when a recipe line exits non-zero or a piped command fails.
@@ -87,7 +88,7 @@ bundle-verify-sync: ## Verify OLM bundle CRD copies match config/crd/bases/ (CI 
 
 .PHONY: bundle-build
 bundle-build: bundle ## Build the OLM bundle image.
-	$(CONTAINER_TOOL) build -f bundle.Dockerfile -t $(BUNDLE_IMG) .
+	$(CONTAINER_TOOL) build $(CONTAINER_BUILD_EXTRA_ARGS) -f bundle.Dockerfile -t $(BUNDLE_IMG) .
 
 .PHONY: bundle-push
 bundle-push: bundle-build ## Push the OLM bundle image.
@@ -141,13 +142,16 @@ test-e2e-ha: ## Run the HA E2E suite (#230 + durable-cache outage continuity) ag
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 	@$(KIND) delete cluster --name $(KIND_CLUSTER)
 
+# go.mod's Go, as in CI, for golangci-lint to load packages with: it cannot read newer export data. `local` = yours.
+LINT_GOTOOLCHAIN ?= $(shell awk '$$1 == "toolchain" { t = $$2 } $$1 == "go" { g = "go" $$2 (($$2 ~ /^[0-9]+\.[0-9]+$$/) ? ".0" : "") } END { print (t ? t : g) }' go.mod)
+
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
-	"$(GOLANGCI_LINT)" run
+	GOTOOLCHAIN=$(LINT_GOTOOLCHAIN) "$(GOLANGCI_LINT)" run
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
-	"$(GOLANGCI_LINT)" run --fix
+	GOTOOLCHAIN=$(LINT_GOTOOLCHAIN) "$(GOLANGCI_LINT)" run --fix
 
 .PHONY: lint-config
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
@@ -177,7 +181,7 @@ run: manifests generate fmt vet ## Run a controller from your host.
 # More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build -t ${IMG} .
+	$(CONTAINER_TOOL) build $(CONTAINER_BUILD_EXTRA_ARGS) -t ${IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -236,26 +240,36 @@ undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.
 # kpt binary path — prefer PATH. `make nephio-install-tools` installs into
 # $(go env GOPATH)/bin; ensure that directory is on your PATH.
 KPT ?= kpt
-KPT_VERSION ?= v1.0.0-beta.65
+KPT_VERSION ?= cli/v1.1.1
 NEPHIO_PKGS := nephio/packages/ntn-operators-crds nephio/packages/ntn-workloads-sample
+# kpt accepts only docker, podman and nerdctl here; any other CONTAINER_TOOL, such as "sudo docker", means docker.
+KRM_FN_RUNTIME ?= $(or $(firstword $(filter podman nerdctl,$(notdir $(CONTAINER_TOOL)))),docker)
 
 .PHONY: nephio-install-tools
-nephio-install-tools: ## Install kpt CLI (Linux/macOS amd64) into $(GOPATH)/bin.
+nephio-install-tools: ## Install kpt $(KPT_VERSION) (Linux/macOS) into $(GOPATH)/bin unless it is on PATH.
 	@set -e; \
 	BIN_DIR="$$(go env GOPATH 2>/dev/null)/bin"; \
 	[ -n "$${BIN_DIR}" ] || { echo "go env GOPATH failed; is Go installed?"; exit 1; }; \
 	mkdir -p "$${BIN_DIR}"; \
 	if command -v kpt >/dev/null 2>&1; then \
-	  echo "kpt already on PATH: $$(command -v kpt) ($$(kpt version 2>/dev/null | head -1))"; \
-	  exit 0; \
+	  HAVE="$$(kpt version 2>/dev/null | head -1)"; \
+	  if [ "$${HAVE}" = "Version: $(patsubst v%,%,$(notdir $(KPT_VERSION)))" ]; then \
+	    echo "kpt already on PATH: $$(command -v kpt) ($${HAVE})"; \
+	    exit 0; \
+	  fi; \
+	  echo "kpt on PATH is $$(command -v kpt) ($${HAVE}); installing $(KPT_VERSION)"; \
 	fi; \
-	OS=$$(uname -s | tr A-Z a-z); ARCH=amd64; \
+	OS=$$(uname -s | tr A-Z a-z); \
+	case "$$(uname -m)" in x86_64|amd64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; \
+	  *) echo "no kpt build for $$(uname -m)"; exit 1 ;; esac; \
 	URL="https://github.com/kptdev/kpt/releases/download/$(KPT_VERSION)/kpt_$${OS}_$${ARCH}"; \
 	echo "Downloading kpt $(KPT_VERSION) from $${URL}"; \
-	curl -sSL -o "$${BIN_DIR}/kpt" "$${URL}"; \
+	curl -fsSL -o "$${BIN_DIR}/kpt.download" "$${URL}"; \
+	mv "$${BIN_DIR}/kpt.download" "$${BIN_DIR}/kpt"; \
 	chmod +x "$${BIN_DIR}/kpt"; \
 	echo "Installed $${BIN_DIR}/kpt ($$("$${BIN_DIR}/kpt" version 2>/dev/null | head -1))"; \
-	echo "If 'kpt' is not on your PATH, run: export PATH=\"$${BIN_DIR}:\$$PATH\""
+	[ "$$(command -v kpt)" = "$${BIN_DIR}/kpt" ] || \
+	  echo "kpt on PATH is $$(command -v kpt || echo missing); run: export PATH=\"$${BIN_DIR}:\$$PATH\""
 
 .PHONY: nephio-sync
 nephio-sync: manifests ## Sync CRDs from config/crd/bases/ into the Nephio ntn-operators-crds package.
@@ -272,12 +286,12 @@ nephio-render: ## Run 'kpt fn render' on both Nephio packages.
 	@set -e; \
 	for pkg in $(NEPHIO_PKGS); do \
 	  echo "==> $$pkg"; \
-	  $(KPT) fn render "$$pkg"; \
+	  KRM_FN_RUNTIME="$(KRM_FN_RUNTIME)" $(KPT) fn render "$$pkg"; \
 	done
 
 .PHONY: nephio-validate
 nephio-validate: ## Run the Nephio package validation suite (test/nephio/validate.sh).
-	@bash test/nephio/validate.sh
+	@KRM_FN_RUNTIME="$(KRM_FN_RUNTIME)" bash test/nephio/validate.sh
 
 .PHONY: nephio-verify-sync
 nephio-verify-sync: ## Verify CRD package copies match config/crd/bases/ (CI drift check).
@@ -304,11 +318,14 @@ KIND ?= kind
 KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
-GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
+# With .custom-gcl.yml, lint uses a custom golangci-lint built with its plugins. Its name holds the Go
+# that builds it and the config's checksum, so changing either builds a new one.
+GOLANGCI_LINT_GO = $(shell go env GOVERSION | cut -d' ' -f1)
+GOLANGCI_LINT = $(LOCALBIN)/golangci-lint$(if $(wildcard .custom-gcl.yml),-custom-$(GOLANGCI_LINT_VERSION)-$(GOLANGCI_LINT_GO)-$(shell cksum < .custom-gcl.yml | cut -d' ' -f1))
 
 ## Tool Versions
-KUSTOMIZE_VERSION ?= v5.8.1
-CONTROLLER_TOOLS_VERSION ?= v0.21.0
+KUSTOMIZE_VERSION ?= v5.8.3
+CONTROLLER_TOOLS_VERSION ?= v0.23.0
 
 #ENVTEST_VERSION is the version of controller-runtime release branch to fetch the envtest setup script (i.e. release-0.20)
 ENVTEST_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/controller-runtime)'; \
@@ -320,7 +337,7 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
   [ -n "$$v" ] || { echo "Set ENVTEST_K8S_VERSION manually (k8s.io/api replace has no tag)" >&2; exit 1; }; \
   printf '%s\n' "$$v" | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')
 
-GOLANGCI_LINT_VERSION ?= v2.12.2
+GOLANGCI_LINT_VERSION ?= v2.16.0
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
 $(KUSTOMIZE): $(LOCALBIN)
@@ -346,20 +363,22 @@ $(ENVTEST): $(LOCALBIN)
 
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
-$(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
-	@test -f .custom-gcl.yml && { \
-		echo "Building custom golangci-lint with plugins..." && \
-		$(GOLANGCI_LINT) custom --destination $(LOCALBIN) --name golangci-lint-custom && \
-		mv -f $(LOCALBIN)/golangci-lint-custom $(GOLANGCI_LINT); \
-	} || true
+$(LOCALBIN)/golangci-lint: $(LOCALBIN)
+	$(call go-install-tool,$(LOCALBIN)/golangci-lint,github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
+$(LOCALBIN)/golangci-lint-custom-%: | $(LOCALBIN)/golangci-lint
+	@echo "Building custom golangci-lint with plugins..."
+	GOTOOLCHAIN=$(GOLANGCI_LINT_GO) "$(LOCALBIN)/golangci-lint" custom --version "$(GOLANGCI_LINT_VERSION)" \
+		--destination "$(LOCALBIN)" --name "$(notdir $@)"
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
+# or was built by a Go older than the current one, whose parser may not read the current standard library.
 # $1 - target path with name of binary
 # $2 - package url which can be installed
 # $3 - specific version of package
 define go-install-tool
-@[ -f "$(1)-$(3)" ] && [ "$$(readlink -- "$(1)" 2>/dev/null)" = "$(1)-$(3)" ] || { \
+@[ -f "$(1)-$(3)" ] && [ "$$(readlink -- "$(1)" 2>/dev/null)" = "$$(realpath "$(1)-$(3)")" ] && \
+built="$$(go version "$(1)-$(3)" | sed 's/.*: //; s/ .*//')" && current="$$(go env GOVERSION | cut -d' ' -f1)" && \
+[ "$$(printf '%s\n' "$$built" "$$current" | sort -V | tail -n1)" = "$$built" ] || { \
 set -e; \
 package=$(2)@$(3) ;\
 echo "Downloading $${package}" ;\
@@ -409,7 +428,7 @@ HELM_CHART_DIR ?= dist/chart
 ## Additional arguments to pass to helm commands
 HELM_EXTRA_ARGS ?=
 
-HELM_VERSION ?= v3.21.2
+HELM_VERSION ?= v3.22.2
 .PHONY: install-helm
 install-helm: $(LOCALBIN) ## Install Helm (pinned version).
 	@{ command -v "$(HELM)" > /dev/null 2>&1 && "$(HELM)" version --short 2>/dev/null | grep -q "$(HELM_VERSION)"; } || { \
